@@ -13,6 +13,13 @@ SPMD_SPM_AT_SEL2	:= 0
 #temporary until the RAM size is reduced
 USE_COHERENT_MEM	:=	1
 INIT_UNUSED_NS_EL2  := 1
+SPD	:= opteed
+EL3_EXCEPTION_HANDLING	:= 1
+
+# Forward OP-TEE owned Group 0 interrupts (secure timer) through the EHF.
+# Needs SPD=opteed on the make command line.
+NPCM845X_OPTEE_FWD_TEST	?= 1
+$(eval $(call add_define,NPCM845X_OPTEE_FWD_TEST))
 
 
 $(eval $(call add_define,RESET_TO_BL31))
@@ -185,7 +192,10 @@ ifeq (${ARCH}, aarch64)
 PLAT_INCLUDES	+=	-Iinclude/plat/arm/common/aarch64
 endif
 
-# Include GICv3 driver files
+# Route GICv2 Group 0 interrupts to EL3 as FIQ
+GICV2_G0_FOR_EL3	:=	1
+
+# Include GICv2 driver files
 include drivers/arm/gic/v2/gicv2.mk
 
 NPCM850_GIC_SOURCES	:=	${GICV2_SOURCES}
@@ -197,6 +207,31 @@ BL31_SOURCES	+=lib/cpus/aarch64/cortex_a35.S \
 		plat/nuvoton/npcm845x/npcm845x_serial_port.c \
 		plat/nuvoton/common/nuvoton_topology.c \
 		plat/nuvoton/npcm845x/npcm845x_bl31_setup.c
+
+ifeq (${NPCM845X_OPTEE_FWD_TEST},1)
+BL31_SOURCES	+=	plat/nuvoton/npcm845x/npcm845x_optee_fwd.c
+# opteed_private.h: state of the OP-TEE dispatcher
+PLAT_INCLUDES	+=	-Iservices/spd/opteed
+# Skip the OP-TEE dispatcher's S-EL1 interrupt registration (see
+# __wrap_register_interrupt_type_handler() in npcm845x_optee_fwd.c)
+TF_LDFLAGS	+=	-Wl,--wrap=register_interrupt_type_handler
+
+# Build-time check: the forwarding takes the dispatcher's S-EL1 interrupt handler
+# from its call register_interrupt_type_handler(INTR_TYPE_S_EL1, ...). If the
+# dispatcher source no longer has that call (for example after a TF-A upgrade),
+# the forwarding would silently stop working, so tell the builder.
+OPTEE_FWD_SEL1_REG := $(shell grep -c "register_interrupt_type_handler.INTR_TYPE_S_EL1" services/spd/opteed/opteed_main.c 2>/dev/null)
+# Build with NPCM845X_OPTEE_FWD_CHECK=0 to turn the error below into a warning,
+# after the forwarding has been reviewed against the new dispatcher.
+NPCM845X_OPTEE_FWD_CHECK ?= 1
+ifneq ($(OPTEE_FWD_SEL1_REG),1)
+ifeq ($(NPCM845X_OPTEE_FWD_CHECK),1)
+$(error NPCM845X_OPTEE_FWD_TEST: services/spd/opteed/opteed_main.c no longer has exactly one call register_interrupt_type_handler(INTR_TYPE_S_EL1, ...). The OP-TEE interrupt forwarding (plat/nuvoton/npcm845x/npcm845x_optee_fwd.c) takes the dispatcher's S-EL1 handler from that call and may not work: review it, then build with NPCM845X_OPTEE_FWD_CHECK=0 to continue)
+else
+$(warning NPCM845X_OPTEE_FWD_TEST: services/spd/opteed/opteed_main.c no longer has exactly one call register_interrupt_type_handler(INTR_TYPE_S_EL1, ...). The OP-TEE interrupt forwarding (plat/nuvoton/npcm845x/npcm845x_optee_fwd.c) takes the dispatcher's S-EL1 handler from that call and may not work: NPCM845X_OPTEE_FWD_CHECK=0, so continuing)
+endif
+endif
+endif
 
 PLAT_BL_COMMON_SOURCES	:=	drivers/delay_timer/delay_timer.c \
 		drivers/delay_timer/generic_delay_timer.c \
@@ -301,7 +336,7 @@ endif
 endif
 
 ifeq (${EL3_EXCEPTION_HANDLING},1)
-BL31_SOURCES	+=	plat/arm/common/aarch64/arm_ehf.c
+BL31_SOURCES	+=	plat/common/aarch64/plat_ehf.c
 endif
 
 ifeq (${SDEI_SUPPORT},1)
@@ -377,10 +412,6 @@ ifeq (${MEASURED_BOOT},1)
 MEASURED_BOOT_MK := drivers/measured_boot/measured_boot.mk
 $(info Including ${MEASURED_BOOT_MK})
 include ${MEASURED_BOOT_MK}
-endif
-
-ifeq (${EL3_EXCEPTION_HANDLING},1)
-BL31_SOURCES	+=	plat/arm/common/aarch64/arm_ehf.c
 endif
 
 BL1_SOURCES	:=
