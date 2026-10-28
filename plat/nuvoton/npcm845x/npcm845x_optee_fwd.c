@@ -200,6 +200,10 @@ int32_t __wrap_register_interrupt_type_handler(uint32_t type,
 					       uint32_t flags)
 {
 	if (type == INTR_TYPE_S_EL1) {
+		/* Like TF-A, accept one S-EL1 handler only */
+		if (optee_sel1_handler != NULL) {
+			return -EALREADY;
+		}
 		optee_sel1_handler = handler;
 		return 0;
 	}
