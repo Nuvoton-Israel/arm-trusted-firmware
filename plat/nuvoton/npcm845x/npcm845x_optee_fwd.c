@@ -19,10 +19,14 @@
  * one of interrupts BL31 does not configure (0x80). So any interrupt OP-TEE
  * configures, SGI, PPI or SPI, is forwarded without listing its ID here.
  *
- * A small SiP service lets OP-TEE read and reset how many interrupts BL31
- * forwarded, to verify the path in a test:
- *   0x82000110  returns the number of forwarded interrupts (all CPUs)
- *   0x82000111  resets the counters
+ * The opposite direction is a small SiP service, for the interrupts
+ * that BL31 owns but that were taken while OP-TEE runs (watchdog pre-timeout
+ * and the stop SGI of the reset code in npcm845x_psci.c). With the GICv2
+ * those are Group 0 as well, so they reach OP-TEE at S-EL1 and BL31 is not
+ * involved. OP-TEE (plat-nuvoton/optee_wdg_fwd.c) recognises them and calls
+ * BL31 (secure callers only; both calls never return):
+ *   0x82000112  watchdog pre-timeout: stop the other CPUs, then this one
+ *   0x82000113  stop SGI: stop this CPU
  *
  * The context switch into OP-TEE is not reimplemented here: it is done by the
  * OP-TEE dispatcher's own S-EL1 interrupt handler. Its address is picked up
@@ -45,15 +49,13 @@
 #include <lib/smccc.h>
 #include <plat/common/platform.h>
 #include <platform_def.h>
+#include <plat_npcm845x.h>
 
 /* OP-TEE dispatcher state (optee_vector_table) */
 #include "opteed_private.h"
 
-#define OPTEE_FWD_FID_GET_COUNT		0x82000110U
-#define OPTEE_FWD_FID_RESET		0x82000111U
-
-/* Per-CPU counters: each CPU only updates its own entry, so no atomics */
-static volatile uint32_t fwd_count[PLATFORM_CORE_COUNT];
+#define OPTEE_FWD_FID_WDG_PRETIMEOUT	0x82000112U
+#define OPTEE_FWD_FID_WDG_STOP_CPU	0x82000113U
 
 /*
  * The OP-TEE dispatcher's S-EL1 interrupt handler, opteed_sel1_interrupt_handler(),
@@ -132,13 +134,14 @@ static int optee_fwd_handler(uint32_t intr_raw, uint32_t flags, void *handle,
 
 	(void)cookie;
 
-	fwd_count[plat_my_core_pos()]++;
-
 	optee_fwd_release(intr_raw);
 
 	if (optee_fwd_enter_optee(flags, handle) != 0) {
 		/* Nobody to forward to: don't leave it pending forever */
-		if (id >= MIN_PPI_ID) {
+		if (id < MIN_PPI_ID) {
+			mmio_write_8(BASE_GICD_BASE + GICD_CPENDSGIR + id,
+				     (uint8_t)(1U << IAR_SGI_SRC_CPU(intr_raw)));
+		} else {
 			gicv2_clear_interrupt_pending(id);
 		}
 	}
@@ -151,29 +154,25 @@ static uintptr_t optee_fwd_smc_handler(uint32_t smc_fid, u_register_t x1,
 				       u_register_t x4, void *cookie,
 				       void *handle, u_register_t flags)
 {
-	uint32_t total = 0U;
-	unsigned int i;
-
 	(void)x1;
 	(void)x2;
 	(void)x3;
 	(void)x4;
 	(void)cookie;
-	(void)flags;
 
 	switch (smc_fid) {
-	case OPTEE_FWD_FID_GET_COUNT:
-		for (i = 0U; i < PLATFORM_CORE_COUNT; i++) {
-			total += fwd_count[i];
+	case OPTEE_FWD_FID_WDG_PRETIMEOUT:
+	case OPTEE_FWD_FID_WDG_STOP_CPU:
+		/*
+		 * These park the calling CPU: only OP-TEE may ask for it, the
+		 * non-secure world must not be able to stop CPUs.
+		 */
+		if (!is_caller_secure(flags)) {
+			SMC_RET1(handle, SMC_UNK);
 		}
-		SMC_RET2(handle, SMC_OK, total);
 
-	case OPTEE_FWD_FID_RESET:
-		for (i = 0U; i < PLATFORM_CORE_COUNT; i++) {
-			fwd_count[i] = 0U;
-		}
-		dsbsy();
-		SMC_RET1(handle, SMC_OK);
+		npcm845x_from_secure(smc_fid ==
+					 OPTEE_FWD_FID_WDG_PRETIMEOUT);
 
 	default:
 		SMC_RET1(handle, SMC_UNK);

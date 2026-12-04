@@ -16,10 +16,10 @@ INIT_UNUSED_NS_EL2  := 1
 SPD	:= opteed
 EL3_EXCEPTION_HANDLING	:= 1
 
-# Forward OP-TEE owned Group 0 interrupts (secure timer) through the EHF.
+# Forward OP-TEE owned Group 0 interrupts through the EHF.
 # Needs SPD=opteed on the make command line.
-NPCM845X_OPTEE_FWD_TEST	?= 1
-$(eval $(call add_define,NPCM845X_OPTEE_FWD_TEST))
+NPCM845X_OPTEE_FWD	?= 1
+$(eval $(call add_define,NPCM845X_OPTEE_FWD))
 
 
 $(eval $(call add_define,RESET_TO_BL31))
@@ -208,7 +208,7 @@ BL31_SOURCES	+=lib/cpus/aarch64/cortex_a35.S \
 		plat/nuvoton/common/nuvoton_topology.c \
 		plat/nuvoton/npcm845x/npcm845x_bl31_setup.c
 
-ifeq (${NPCM845X_OPTEE_FWD_TEST},1)
+ifeq (${NPCM845X_OPTEE_FWD},1)
 BL31_SOURCES	+=	plat/nuvoton/npcm845x/npcm845x_optee_fwd.c
 # opteed_private.h: state of the OP-TEE dispatcher
 PLAT_INCLUDES	+=	-Iservices/spd/opteed
@@ -226,9 +226,9 @@ OPTEE_FWD_SEL1_REG := $(shell grep -c "register_interrupt_type_handler.INTR_TYPE
 NPCM845X_OPTEE_FWD_CHECK ?= 1
 ifneq ($(OPTEE_FWD_SEL1_REG),1)
 ifeq ($(NPCM845X_OPTEE_FWD_CHECK),1)
-$(error NPCM845X_OPTEE_FWD_TEST: services/spd/opteed/opteed_main.c no longer has exactly one call register_interrupt_type_handler(INTR_TYPE_S_EL1, ...). The OP-TEE interrupt forwarding (plat/nuvoton/npcm845x/npcm845x_optee_fwd.c) takes the dispatcher's S-EL1 handler from that call and may not work: review it, then build with NPCM845X_OPTEE_FWD_CHECK=0 to continue)
+$(error NPCM845X_OPTEE_FWD_CHECK: services/spd/opteed/opteed_main.c no longer has exactly one call register_interrupt_type_handler(INTR_TYPE_S_EL1, ...). The OP-TEE interrupt forwarding (plat/nuvoton/npcm845x/npcm845x_optee_fwd.c) takes the dispatcher's S-EL1 handler from that call and may not work: review it, then build with NPCM845X_OPTEE_FWD_CHECK=0 to continue)
 else
-$(warning NPCM845X_OPTEE_FWD_TEST: services/spd/opteed/opteed_main.c no longer has exactly one call register_interrupt_type_handler(INTR_TYPE_S_EL1, ...). The OP-TEE interrupt forwarding (plat/nuvoton/npcm845x/npcm845x_optee_fwd.c) takes the dispatcher's S-EL1 handler from that call and may not work: NPCM845X_OPTEE_FWD_CHECK=0, so continuing)
+$(warning NPCM845X_OPTEE_FWD_CHECK: services/spd/opteed/opteed_main.c no longer has exactly one call register_interrupt_type_handler(INTR_TYPE_S_EL1, ...). The OP-TEE interrupt forwarding (plat/nuvoton/npcm845x/npcm845x_optee_fwd.c) takes the dispatcher's S-EL1 handler from that call and may not work: NPCM845X_OPTEE_FWD_CHECK=0, so continuing)
 endif
 endif
 endif

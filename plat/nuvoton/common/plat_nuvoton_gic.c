@@ -22,12 +22,6 @@ static const interrupt_prop_t g0_interrupt_props[] = {
 			GICV2_INTR_GROUP0, GIC_INTR_CFG_LEVEL),
 	INTR_PROP_DESC(NPCM845X_WDG_INT2, PLAT_WDG_PRI,
 			GICV2_INTR_GROUP0, GIC_INTR_CFG_LEVEL),
-#if NPCM845X_OPTEE_FWD_TEST
-	INTR_PROP_DESC(OPTEE_FWD_TIMER_ID, PLAT_OPTEE_FWD_PRI,
-			GICV2_INTR_GROUP0, GIC_INTR_CFG_LEVEL),
-	INTR_PROP_DESC(OPTEE_FWD_SGI_ID, PLAT_OPTEE_FWD_PRI,
-			GICV2_INTR_GROUP0, GIC_INTR_CFG_EDGE),
-#endif
 };
 
 static unsigned int target_mask_array[PLATFORM_CORE_COUNT];
@@ -43,9 +37,7 @@ gicv2_driver_data_t arm_gic_data = {
 
 void plat_gic_driver_init(void)
 {
-	INFO("Function: %s:%d\n", __func__, __LINE__);
 	gicv2_driver_init(&arm_gic_data);
-	INFO("Function: %s:%d\n", __func__, __LINE__);
 }
 
 void plat_gic_init(void)

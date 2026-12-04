@@ -110,7 +110,7 @@
 #define NPCM845X_WDG_INT1 80U
 
 /*
- * WD2 pre-timeout FIQ: GIC interrupt #49 → ARM A35 INTID 81
+ * WD2 pre-timeout FIQ: GIC interrupt #49 -> ARM A35 INTID 81
  * (Timer Module 2 watchdog, fires 1024 prescale clocks before WD reset)
  */
 #define NPCM845X_WDG_INT2 81U
@@ -121,16 +121,13 @@
 /* EHF priority used by the watchdog firmware-first dispatcher and reset SGI. */
 #define PLAT_WDG_PRI U(0x20)
 
-#if NPCM845X_OPTEE_FWD_TEST
+#if NPCM845X_OPTEE_FWD
 /*
  * Group 0 interrupts owned by OP-TEE. They are EL3 interrupts (GICv2 Group 0
  * is for EL3), so BL31 takes them through the EHF while the non-secure world
  * runs and forwards them to OP-TEE as S-EL1 interrupts.
  */
 #define PLAT_OPTEE_FWD_PRI	U(0x00)
-/* Interrupts BL31 configures for the OP-TEE forwarding test */
-#define OPTEE_FWD_TIMER_ID	29U	/* secure physical timer PPI (CNTPS) */
-#define OPTEE_FWD_SGI_ID	8U	/* a secure SGI */
 
 #define PLAT_EHF_DESC EHF_PRI_DESC(PLAT_PRI_BITS, PLAT_WDG_PRI), \
 		      EHF_PRI_DESC(PLAT_PRI_BITS, PLAT_OPTEE_FWD_PRI)

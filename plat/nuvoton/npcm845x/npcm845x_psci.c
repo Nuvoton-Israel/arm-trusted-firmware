@@ -36,14 +36,6 @@ static volatile uint32_t cpus_stopped;
 static volatile uint32_t online_cpus = (U(1) << PLAT_PRIMARY_CPU);
 static spinlock_t reset_lock;
 
-/* Write per-CPU debug bits into the scratchpad register at 0xf0800E7C. */
-static void npcm845x_scratchpad_mark(unsigned int cpu_id, uint32_t mask)
-{
-	spin_lock(&reset_lock);
-	mmio_write_32(0xf0800E7C, mmio_read_32(0xf0800E7C) | (mask << cpu_id));
-	spin_unlock(&reset_lock);
-}
-
 static bool npcm845x_is_watchdog_pretimeout_irq(unsigned int irq)
 {
 	return (irq == NPCM845X_WDG_INT0) ||
@@ -150,7 +142,6 @@ int npcm845x_validate_ns_entrypoint(uintptr_t entrypoint)
 	 * Check if the non secure entrypoint lies within the non
 	 * secure DRAM.
 	 */
-	NOTICE("%s() nuvoton_psci\n", __func__);
 #ifdef PLAT_ARM_TRUSTED_DRAM_BASE
 	if ((entrypoint >= PLAT_ARM_TRUSTED_DRAM_BASE) &&
 		(entrypoint < (PLAT_ARM_TRUSTED_DRAM_BASE +
@@ -172,8 +163,6 @@ int npcm845x_validate_ns_entrypoint(uintptr_t entrypoint)
  ******************************************************************************/
 void npcm845x_cpu_standby(plat_local_state_t cpu_state)
 {
-	NOTICE("%s() nuvoton_psci\n", __func__);
-
 	uint64_t scr;
 
 	scr = read_scr_el3();
@@ -237,8 +226,6 @@ int npcm845x_pwr_domain_on(u_register_t mpidr)
  ******************************************************************************/
 void npcm845x_pwr_domain_suspend(const psci_power_state_t *target_state)
 {
-	NOTICE("%s() nuvoton_psci\n", __func__);
-
 	for (size_t i = 0; (uint64_t)i <= PLAT_MAX_PWR_LVL; i++) {
 		INFO("%s: target_state->pwr_domain_state[%lu]=%x\n",
 			__func__, i, target_state->pwr_domain_state[i]);
@@ -258,8 +245,6 @@ void npcm845x_pwr_domain_suspend(const psci_power_state_t *target_state)
  ******************************************************************************/
 void npcm845x_pwr_domain_on_finish(const psci_power_state_t *target_state)
 {
-	NOTICE("%s() nuvoton_psci\n", __func__);
-
 	for (size_t i = 0; (uint64_t)i <= PLAT_MAX_PWR_LVL; i++) {
 		INFO("%s: target_state->pwr_domain_state[%lu]=%x\n",
 			__func__, i, target_state->pwr_domain_state[i]);
@@ -281,8 +266,6 @@ void npcm845x_pwr_domain_on_finish(const psci_power_state_t *target_state)
  ******************************************************************************/
 void npcm845x_pwr_domain_suspend_finish(const psci_power_state_t *target_state)
 {
-	NOTICE("%s() nuvoton_psci\n", __func__);
-
 	for (size_t i = 0; (uint64_t)i <= PLAT_MAX_PWR_LVL; i++) {
 		INFO("%s: target_state->pwr_domain_state[%lu]=%x\n",
 			__func__, i, target_state->pwr_domain_state[i]);
@@ -298,51 +281,35 @@ void npcm845x_pwr_domain_suspend_finish(const psci_power_state_t *target_state)
 
 
 /*
- * EL3 interrupt handler invoked on secondary CPUs when a system reset
- * is requested.  The CPU acknowledges the SGI, signals that it has
- * stopped, and parks in WFI so that no further memory accesses are
- * generated before the SWRST1 fires.
+ * Quiesce the other CPUs: send the stop SGI to every other online CPU and
+ * wait until they have all parked.
  */
-static int npcm845x_wd2_ehf_handler(uint32_t intr_raw, uint32_t flags,
-				    void *handle, void *cookie)
+static void npcm845x_stop_others(unsigned int cpu_id)
 {
-	unsigned int cpu_id = plat_my_core_pos();
-	unsigned int irq = plat_ic_get_interrupt_id(intr_raw);
+	uint32_t all_stopped = npcm845x_prepare_stop_targets(cpu_id);
 
-	(void)flags;
-	(void)handle;
-	(void)cookie;
+	/* Send stop SGI to every other online CPU */
+	npcm845x_raise_stop_sgis(all_stopped);
 
-	if (irq == INTR_ID_UNAVAILABLE) {
-		npcm845x_scratchpad_mark(cpu_id, 0x00000100U);
-		return 0;
+	/* Wait until all other online CPUs have parked */
+	while ((cpus_stopped & all_stopped) != all_stopped) {
+		;
 	}
+}
 
-	/*
-	 * If this is a watchdog pre-timeout FIQ (fires 1024 prescale clocks
-	 * before the watchdog reset), send stop SGIs to all other CPUs so they
-	 * quiesce before the watchdog fires.
-	 */
-	if (npcm845x_is_watchdog_pretimeout_irq(irq)) {
-		uint32_t all_stopped = npcm845x_prepare_stop_targets(cpu_id);
-
-		/* Send stop SGI to every other online CPU */
-		npcm845x_raise_stop_sgis(all_stopped);
-		npcm845x_scratchpad_mark(cpu_id, 0x00010000U);
-
-		/* Wait until all other online CPUs have parked */
-		while ((cpus_stopped & all_stopped) != all_stopped) {
-			;
-		}
-	} else if (irq == FIQ_SMP_CALL_SGI) {
-		npcm845x_scratchpad_mark(cpu_id, 0x00100000U);
-		//NOTICE("%s: CPU%u: stop SGI (irq=%u)\n", __func__, cpu_id, irq);
-	} else {
-		npcm845x_scratchpad_mark(cpu_id, 0x01000000U);
-		//ERROR("%s: CPU%u: unexpected EL3 interrupt (irq=%u)\n", __func__, cpu_id, irq);
-		panic();
-	}
-
+/*
+ * Stop this CPU: drain its memory transactions, signal that it has stopped
+ * and park it in WFI, never to return.
+ *
+ * @intr_raw: value acknowledged from the GIC, ended before parking. Pass
+ *	      INTR_ID_UNAVAILABLE when the interrupt was not acknowledged by
+ *	      BL31 (the SMC path from OP-TEE): the interrupt then stays active,
+ *	      which only keeps lower priority interrupts away from a CPU that
+ *	      is parked anyway.
+ */
+static void __dead2 npcm845x_park_this_cpu(unsigned int cpu_id,
+					   uint32_t intr_raw)
+{
 	/* Drain all outstanding memory transactions on this CPU */
 	dsbsy();
 	isb();
@@ -354,23 +321,77 @@ static int npcm845x_wd2_ehf_handler(uint32_t intr_raw, uint32_t flags,
 	spin_unlock(&reset_lock);
 
 	/* Complete the active EL3 interrupt before parking this CPU. */
-	plat_ic_end_of_interrupt(intr_raw);
-
-	npcm845x_scratchpad_mark(cpu_id, 0x10000000U);
+	if (intr_raw != INTR_ID_UNAVAILABLE) {
+		plat_ic_end_of_interrupt(intr_raw);
+	}
 
 	/* Park forever -- never return to the non-secure world */
 	while (1) {
 		wfi();
 	}
-
-	/* Not reached */
-	return 0;
 }
 
-void npcm845x_wd2_ehf_setup(void)
+/*
+ * EL3 interrupt handler invoked on secondary CPUs when a system reset
+ * is requested.  The CPU acknowledges the SGI, signals that it has
+ * stopped, and parks in WFI so that no further memory accesses are
+ * generated before the SWRST1 fires.
+ *
+ * It only runs for interrupts taken while the non-secure world runs. While
+ * OP-TEE runs the same interrupts are taken at S-EL1 and OP-TEE hands them to
+ * npcm845x_from_secure() below.
+ */
+static int npcm845x_wd_ehf_handler(uint32_t intr_raw, uint32_t flags,
+				   void *handle, void *cookie)
 {
-	INFO("Function: %s:%d\n", __func__, __LINE__);
-	ehf_register_priority_handler(PLAT_WDG_PRI, npcm845x_wd2_ehf_handler);
+	unsigned int cpu_id = plat_my_core_pos();
+	unsigned int irq = plat_ic_get_interrupt_id(intr_raw);
+
+	(void)flags;
+	(void)handle;
+	(void)cookie;
+
+	if (irq == INTR_ID_UNAVAILABLE) {
+		return 0;
+	}
+
+	/* Pre-timeout FIQ: stop the other CPUs before the watchdog fires */
+	if (npcm845x_is_watchdog_pretimeout_irq(irq)) {
+		npcm845x_stop_others(cpu_id);
+	} else if (irq != FIQ_SMP_CALL_SGI) {
+		panic();
+	}
+
+	npcm845x_park_this_cpu(cpu_id, intr_raw);
+}
+
+/*
+ * Entry for the watchdog interrupts that were taken at S-EL1 while OP-TEE ran.
+ * GICv2 Group 0 is signalled as FIQ and BL31 only owns it while the non-secure
+ * world runs, so OP-TEE takes (and acknowledges) these itself. It does not
+ * know them and calls here, through the SiP service in npcm845x_optee_fwd.c,
+ * to run the same code as npcm845x_wd_ehf_handler().
+ *
+ * @pretimeout: true for a watchdog pre-timeout (INTID 79, 80, 81): stop the
+ *		other CPUs, then this one. false for the stop SGI
+ *		(FIQ_SMP_CALL_SGI): stop this CPU only.
+ *
+ * Never returns: the CPU is parked until the watchdog resets the system.
+ */
+void __dead2 npcm845x_from_secure(bool pretimeout)
+{
+	unsigned int cpu_id = plat_my_core_pos();
+
+	if (pretimeout) {
+		npcm845x_stop_others(cpu_id);
+	}
+
+	npcm845x_park_this_cpu(cpu_id, INTR_ID_UNAVAILABLE);
+}
+
+void npcm845x_wd_ehf_setup(void)
+{
+	ehf_register_priority_handler(PLAT_WDG_PRI, npcm845x_wd_ehf_handler);
 }
 
 void __dead2 npcm845x_system_reset(void)
@@ -380,8 +401,6 @@ void __dead2 npcm845x_system_reset(void)
 	unsigned int my_cpu = plat_my_core_pos();
 	uint32_t all_stopped;
 
-	NOTICE("%s() nuvoton_psci\n", __func__);
-	INFO("Function: %s:%d\n", __func__, __LINE__);
 	console_flush();
 
 	dsbsy();
@@ -419,7 +438,6 @@ void __dead2 npcm845x_system_reset(void)
 	/* Setting SW1 control register */
 	mmio_write_32(RESET_BASE_ADDR + 0x44, val);
 	/* Set SW1 reset */
-	npcm845x_scratchpad_mark(my_cpu, 0x00000001U);
 	mmio_write_32(RESET_BASE_ADDR + 0x14, 0x8);
 	dsb();
 
@@ -434,7 +452,6 @@ int npcm845x_validate_power_state(unsigned int power_state,
 	unsigned int state_id;
 	int i;
 
-	NOTICE("%s() nuvoton_psci\n", __func__);
 	assert(req_state);
 
 	/*
@@ -477,7 +494,6 @@ void npcm845x_get_sys_suspend_power_state(psci_power_state_t *req_state)
 {
 	unsigned int i;
 
-	NOTICE("%s() nuvoton_psci\n", __func__);
 
 	for (i = ARM_PWR_LVL0; (uint64_t)i <= PLAT_MAX_PWR_LVL; i++) {
 		req_state->pwr_domain_state[i] = (uint8_t)PLAT_LOCAL_STATE_OFF;
@@ -538,8 +554,6 @@ void __dead2 npcm845x_pwr_down_wfi(
  ******************************************************************************/
 void npcm845x_pwr_domain_off(const psci_power_state_t *target_state)
 {
-	NOTICE("%s() nuvoton_psci\n", __func__);
-
 	for (size_t i = 0; (uint64_t)i <= PLAT_MAX_PWR_LVL; i++) {
 		INFO("%s: target_state->pwr_domain_state[%lu]=%x\n",
 			__func__, i, target_state->pwr_domain_state[i]);
