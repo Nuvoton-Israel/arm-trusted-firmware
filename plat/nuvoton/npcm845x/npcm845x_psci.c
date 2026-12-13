@@ -11,17 +11,82 @@
 
 #include <arch.h>
 #include <arch_helpers.h>
+#include <bl31/ehf.h>
+#include <bl31/interrupt_mgmt.h>
 #include <common/debug.h>
 #include <drivers/arm/gicv2.h>
 #include <lib/mmio.h>
 #include <lib/psci/psci.h>
 #include <lib/semihosting.h>
+#include <lib/spinlock.h>
 #include <npcm845x_clock.h>
 #include <plat/arm/common/plat_arm.h>
 #include <plat/common/platform.h>
 #include <plat_npcm845x.h>
+#include <platform_def.h>
 
 #define ADP_STOPPED_APPLICATION_EXIT 0x20026
+
+/*
+ * Per-CPU state for pre-reset service synchronisation.
+ * Each CPU sets its bit in prereset_done once its pre-reset handling finishes.
+ */
+static volatile uint32_t prereset_done;
+static volatile uint32_t online_cpus = (U(1) << PLAT_PRIMARY_CPU);
+static spinlock_t reset_lock;
+
+static bool npcm845x_is_watchdog_pretimeout_irq(unsigned int irq)
+{
+	return (irq == NPCM845X_WDG_INT0) ||
+		(irq == NPCM845X_WDG_INT1) ||
+		(irq == NPCM845X_WDG_INT2);
+}
+
+static u_register_t npcm845x_core_pos_to_mpidr(unsigned int core_pos)
+{
+	assert(core_pos < PLATFORM_CORE_COUNT);
+	assert(core_pos < PLATFORM_MAX_CPU_PER_CLUSTER);
+
+	return (u_register_t)(core_pos << MPIDR_AFF0_SHIFT);
+}
+
+static void npcm845x_mark_cpu_online(unsigned int cpu_id)
+{
+	spin_lock(&reset_lock);
+	online_cpus |= (U(1) << cpu_id);
+	prereset_done &= ~(U(1) << cpu_id);
+	spin_unlock(&reset_lock);
+}
+
+static void npcm845x_mark_cpu_offline(unsigned int cpu_id)
+{
+	spin_lock(&reset_lock);
+	online_cpus &= ~(U(1) << cpu_id);
+	prereset_done &= ~(U(1) << cpu_id);
+	spin_unlock(&reset_lock);
+}
+
+static uint32_t npcm845x_prereset_targets(unsigned int cpu_id)
+{
+	uint32_t targets;
+
+	spin_lock(&reset_lock);
+	targets = online_cpus & ~(U(1) << cpu_id);
+	prereset_done &= ~targets;
+	spin_unlock(&reset_lock);
+
+	return targets;
+}
+
+static void npcm845x_raise_prereset_sgis(uint32_t targets)
+{
+	for (unsigned int i = 0; i < PLATFORM_CORE_COUNT; i++) {
+		if ((targets & (U(1) << i)) != 0U) {
+			plat_ic_raise_el3_sgi(FIQ_SMP_CALL_SGI,
+					      npcm845x_core_pos_to_mpidr(i));
+		}
+	}
+}
 
 /* Make composite power state parameter till power level 0 */
 #if PSCI_EXTENDED_STATE_ID
@@ -170,6 +235,7 @@ void npcm845x_pwr_domain_suspend(const psci_power_state_t *target_state)
 			__func__, i, target_state->pwr_domain_state[i]);
 	}
 
+	npcm845x_mark_cpu_offline(plat_my_core_pos());
 	gicv2_cpuif_disable();
 
 	NOTICE("%s() Out of suspend\n", __func__);
@@ -193,8 +259,9 @@ void npcm845x_pwr_domain_on_finish(const psci_power_state_t *target_state)
 	assert(target_state->pwr_domain_state[MPIDR_AFFLVL0] ==
 			PLAT_LOCAL_STATE_OFF);
 
-	gicv2_pcpu_distif_init();
+	plat_gic_pcpu_init();
 	gicv2_cpuif_enable();
+	npcm845x_mark_cpu_online(plat_my_core_pos());
 }
 
 
@@ -215,10 +282,111 @@ void npcm845x_pwr_domain_suspend_finish(const psci_power_state_t *target_state)
 	assert(target_state->pwr_domain_state[MPIDR_AFFLVL0] ==
 			PLAT_LOCAL_STATE_OFF);
 
-	gicv2_pcpu_distif_init();
+	plat_gic_pcpu_init();
 	gicv2_cpuif_enable();
+	npcm845x_mark_cpu_online(plat_my_core_pos());
 }
 
+
+/*
+ * Run pre-reset synchronisation across the other online CPUs: signal the
+ * pre-reset SGI and wait until their pre-reset handling has completed.
+ */
+static void npcm845x_prereset_sync_others(unsigned int cpu_id)
+{
+	uint32_t targets = npcm845x_prereset_targets(cpu_id);
+
+	npcm845x_raise_prereset_sgis(targets);
+
+	while ((prereset_done & targets) != targets) {
+		;
+	}
+}
+
+/*
+ * Complete pre-reset handling on this CPU: drain outstanding memory
+ * transactions, record completion, end the EL3 interrupt if one was
+ * acknowledged here, and wait in WFI for the reset.
+ *
+ * @intr_raw: value acknowledged from the GIC, or INTR_ID_UNAVAILABLE when
+ *	      entered via the SMC path from OP-TEE (where OP-TEE acknowledged
+ *	      the interrupt).
+ */
+static void __dead2 npcm845x_prereset_finish(unsigned int cpu_id,
+					     uint32_t intr_raw)
+{
+	/* Drain all outstanding memory transactions on this CPU */
+	dsbsy();
+	isb();
+
+	spin_lock(&reset_lock);
+	prereset_done |= (1U << cpu_id);
+	dsb();
+	spin_unlock(&reset_lock);
+
+	if (intr_raw != INTR_ID_UNAVAILABLE) {
+		plat_ic_end_of_interrupt(intr_raw);
+	}
+
+	while (1) {
+		wfi();
+	}
+}
+
+/*
+ * EL3 handler for watchdog pre-timeout and pre-reset SGI interrupts taken
+ * while the non-secure world runs. While OP-TEE runs, the same interrupts are
+ * taken at S-EL1 and OP-TEE hands them to npcm845x_from_secure() below.
+ */
+static int npcm845x_wd_ehf_handler(uint32_t intr_raw, uint32_t flags,
+				   void *handle, void *cookie)
+{
+	unsigned int cpu_id = plat_my_core_pos();
+	unsigned int irq = plat_ic_get_interrupt_id(intr_raw);
+
+	(void)flags;
+	(void)handle;
+	(void)cookie;
+
+	if (irq == INTR_ID_UNAVAILABLE) {
+		return 0;
+	}
+
+	/* Handle watchdog pre-reset services */
+	if (npcm845x_is_watchdog_pretimeout_irq(irq)) {
+		npcm845x_prereset_sync_others(cpu_id);
+	} else if (irq != FIQ_SMP_CALL_SGI) {
+		panic();
+	}
+
+	npcm845x_prereset_finish(cpu_id, intr_raw);
+}
+
+/*
+ * Entry for the watchdog pre-timeout and pre-reset SGI interrupts taken at
+ * S-EL1 while OP-TEE ran. GICv2 Group 0 is signalled as FIQ and BL31 only
+ * owns it while the non-secure world runs, so OP-TEE takes (and acknowledges)
+ * these itself and calls here through the SiP service in npcm845x_optee_fwd.c
+ * to run the same pre-reset services as npcm845x_wd_ehf_handler().
+ *
+ * @pretimeout: true for a watchdog pre-timeout (INTID 79, 80, 81), false for
+ *		the pre-reset SGI (FIQ_SMP_CALL_SGI).
+ */
+void __dead2 npcm845x_from_secure(bool pretimeout)
+{
+	unsigned int cpu_id = plat_my_core_pos();
+
+	if (pretimeout) {
+		npcm845x_prereset_sync_others(cpu_id);
+	}
+
+	npcm845x_prereset_finish(cpu_id, INTR_ID_UNAVAILABLE);
+}
+
+void npcm845x_wd_ehf_setup(void)
+{
+	ehf_register_priority_handler(PLAT_WDG_PRI, npcm845x_wd_ehf_handler);
+}
 
 void __dead2 npcm845x_system_reset(void)
 {
@@ -226,7 +394,21 @@ void __dead2 npcm845x_system_reset(void)
 	uint32_t val;
 
 	NOTICE("%s() nuvoton_psci\n", __func__);
+	unsigned int my_cpu = plat_my_core_pos();
+	uint32_t targets;
+
 	console_flush();
+
+	dsbsy();
+	isb();
+
+	/* Run pre-reset services across the other online CPUs before SWRST1 */
+	targets = npcm845x_prereset_targets(my_cpu);
+	npcm845x_raise_prereset_sgis(targets);
+
+	while ((prereset_done & targets) != targets) {
+		;
+	}
 
 	dsbsy();
 	isb();
@@ -369,6 +551,7 @@ void npcm845x_pwr_domain_off(const psci_power_state_t *target_state)
 			__func__, i, target_state->pwr_domain_state[i]);
 	}
 
+	npcm845x_mark_cpu_offline(plat_my_core_pos());
 	plat_secondary_cold_boot_setup();
 }
 
